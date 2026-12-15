@@ -1,4 +1,5 @@
 # IndexNow Git Publisher
+[English](README.md) | [Русский](README.ru.md)
 
 Автоматизированный GitHub Actions workflow для обнаружения значимых изменений HTML-страниц в репозитории сайта, проверки опубликованного содержимого и отправки подтверждённых URL в IndexNow API.
 
