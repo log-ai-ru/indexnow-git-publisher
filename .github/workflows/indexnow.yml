@@ -1,0 +1,984 @@
+name: IndexNow Git Publisher
+
+on:
+  schedule:
+    - cron: '44 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: indexnow-git-publisher
+  cancel-in-progress: false
+
+jobs:
+  indexnow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      INDEXNOW_EXCLUDED_PATHS: ${{ vars.INDEXNOW_EXCLUDED_PATHS || '/authors/,/tags/,/page/' }}
+      DRY_RUN: ${{ vars.INDEXNOW_DRY_RUN || 'true' }}
+      WEBSITE_URL: ${{ vars.WEBSITE_URL }}
+      WEBSITE_REPOSITORY: ${{ vars.WEBSITE_REPOSITORY }}
+      WEBSITE_BRANCH: ${{ vars.WEBSITE_BRANCH || 'main' }}
+
+    steps:
+      - name: Checkout automation repository
+        uses: actions/checkout@v7
+
+      - name: Checkout website repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.WEBSITE_REPOSITORY }}
+          ref: ${{ vars.WEBSITE_BRANCH || 'main' }}
+          token: ${{ secrets.WEBSITE_REPO_TOKEN }}
+          path: website
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Initialize state
+        id: state
+        shell: bash
+        run: |
+          mkdir -p state
+
+          if [ ! -f state/last-processed-sha ]; then
+            git -C website rev-parse HEAD > state/last-processed-sha
+
+            echo "Baseline initialized."
+            echo "No URLs will be submitted."
+
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect meaningful page changes
+        if: steps.state.outputs.ready == 'true'
+        id: detect
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import PurePosixPath
+          from urllib.parse import quote
+          from html.parser import HTMLParser
+
+          BASE_FILE = "state/last-processed-sha"
+          QUEUE_FILE = "state/pending.json"
+          TARGET_FILE = "state/queue-target-sha"
+
+          def git(*args):
+              return subprocess.check_output(
+                  ["git", "-C", "website", *args],
+                  stderr=subprocess.DEVNULL
+              ).decode("utf-8", errors="replace")
+
+          def atomic_write(path, content):
+              temporary = path + ".tmp"
+
+              with open(temporary, "w") as f:
+                  f.write(content)
+
+              os.replace(temporary, path)
+
+          head = git("rev-parse", "HEAD").strip()
+          base = open(BASE_FILE).read().strip()
+
+          queue = (
+              json.load(open(QUEUE_FILE))
+              if os.path.exists(QUEUE_FILE)
+              else []
+          )
+
+          if queue:
+              if not os.path.exists(TARGET_FILE):
+                  raise SystemExit(
+                      "ERROR: Existing queue has no target SHA."
+                  )
+
+              comparison_base = open(TARGET_FILE).read().strip()
+
+              print(f"Existing queue retained: {len(queue)} URLs")
+
+          else:
+              if base == head:
+                  print("No new website commits.")
+
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      f.write("ready=false\n")
+
+                  raise SystemExit(0)
+
+              comparison_base = base
+
+          class Extractor(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+
+                  self.main_depth = 0
+                  self.main = []
+
+                  self.title_depth = 0
+                  self.title = []
+
+                  self.meta = {}
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+
+                  if tag == "main":
+                      self.main_depth += 1
+
+                  if tag == "title":
+                      self.title_depth += 1
+
+                  if tag == "meta":
+                      name = attrs.get("name", "").lower()
+
+                      if name in ("description", "robots"):
+                          self.meta[name] = attrs.get("content", "")
+
+                  if tag == "link":
+                      rel = attrs.get("rel", "").lower().split()
+
+                      if "canonical" in rel:
+                          self.meta["canonical"] = attrs.get("href", "")
+
+                  if self.main_depth:
+                      rendered = "<" + tag
+
+                      for key, value in sorted(attrs.items()):
+                          rendered += f' {key}="{value}"'
+
+                      rendered += ">"
+
+                      self.main.append(rendered)
+
+              def handle_endtag(self, tag):
+                  if self.main_depth:
+                      self.main.append(f"</{tag}>")
+
+                  if tag == "main" and self.main_depth:
+                      self.main_depth -= 1
+
+                  if tag == "title" and self.title_depth:
+                      self.title_depth -= 1
+
+              def handle_data(self, data):
+                  if self.main_depth:
+                      self.main.append(data)
+
+                  if self.title_depth:
+                      self.title.append(data)
+
+          def fingerprint(html):
+              parser = Extractor()
+              parser.feed(html)
+
+              normalize = lambda value: re.sub(
+                  r"\s+", " ", value
+              ).strip()
+
+              data = {
+                  "main": normalize("".join(parser.main)),
+                  "title": normalize(" ".join(parser.title)),
+                  "description": normalize(
+                      parser.meta.get("description", "")
+                  ),
+                  "canonical": normalize(
+                      parser.meta.get("canonical", "")
+                  ),
+                  "robots": normalize(
+                      parser.meta.get("robots", "")
+                  )
+              }
+
+              return json.dumps(
+                  data,
+                  ensure_ascii=False,
+                  sort_keys=True
+              )
+
+          def read_file(revision, path):
+              try:
+                  return git("show", f"{revision}:{path}")
+              except subprocess.CalledProcessError:
+                  return None
+
+          def make_url(path):
+              if PurePosixPath(path).name == "404.html":
+                  return None
+
+              if path == "index.html":
+                  url = "/"
+
+              elif path.endswith("/index.html"):
+                  url = "/" + path[:-10]
+
+              else:
+                  url = "/" + path
+
+              lower = url.lower()
+
+              excluded = tuple(
+                  part.strip().lower()
+                  for part in os.environ.get(
+                      "INDEXNOW_EXCLUDED_PATHS", ""
+                  ).split(",")
+                  if part.strip()
+              )
+
+              if any(part in lower for part in excluded):
+                  return None
+
+              return quote(url, safe="/:@-._~")
+
+          diff = git(
+              "diff",
+              "--no-renames",
+              "--name-status",
+              comparison_base,
+              head,
+              "--",
+              "*.html"
+          )
+
+          changes = {}
+
+          for line in diff.splitlines():
+              parts = line.split("\t")
+
+              if len(parts) != 2:
+                  continue
+
+              status, path = parts
+
+              if not path.lower().endswith(".html"):
+                  continue
+
+              url = make_url(path)
+
+              if not url:
+                  continue
+
+              old = read_file(comparison_base, path)
+              new = read_file(head, path)
+
+              if status == "D" or new is None:
+                  if old is not None:
+                      changes[url] = {
+                          "url": url,
+                          "deleted": True
+                      }
+
+                  continue
+
+              if old is None:
+                  changes[url] = {
+                      "url": url,
+                      "deleted": False,
+                      "path": path
+                  }
+
+                  continue
+
+              if fingerprint(old) != fingerprint(new):
+                  changes[url] = {
+                      "url": url,
+                      "deleted": False,
+                      "path": path
+                  }
+
+          if queue:
+              merged = {
+                  item["url"]: item
+                  for item in queue
+              }
+
+              for item in changes.values():
+                  merged[item["url"]] = item
+
+              queue = list(merged.values())
+
+          else:
+              queue = list(changes.values())
+
+          if queue:
+              atomic_write(
+                  TARGET_FILE,
+                  head + "\n"
+              )
+          else:
+              atomic_write(
+                  BASE_FILE,
+                  head + "\n"
+              )
+
+              if os.path.exists(TARGET_FILE):
+                  os.remove(TARGET_FILE)
+
+          print(f"Meaningful changes found: {len(queue)}")
+
+          atomic_write(
+              QUEUE_FILE,
+              json.dumps(queue, ensure_ascii=False, indent=2)
+          )
+
+          print("Pending URLs:")
+
+          for item in queue:
+              print(
+                  ("DELETED " if item["deleted"] else "CHANGED ")
+                  + item["url"]
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  f"ready={'true' if queue else 'false'}\n"
+              )
+          PY
+
+      - name: Verify published content and prepare batch
+        if: steps.detect.outputs.ready == 'true'
+        id: verify
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlparse
+
+          DOMAIN = os.environ.get("WEBSITE_URL", "").rstrip("/")
+
+          parsed_domain = urlparse(DOMAIN)
+
+          if (
+              parsed_domain.scheme != "https"
+              or not parsed_domain.hostname
+              or parsed_domain.path
+              or parsed_domain.query
+              or parsed_domain.fragment
+              or parsed_domain.username
+              or parsed_domain.password
+          ):
+              raise SystemExit(
+                  "WEBSITE_URL must be a valid HTTPS origin without a path."
+              )
+
+          def same_origin(url):
+              try:
+                  parsed = urlparse(url)
+
+                  if (
+                      parsed.scheme != "https"
+                      or not parsed.hostname
+                      or parsed.hostname.lower()
+                      != parsed_domain.hostname.lower()
+                      or parsed.username
+                      or parsed.password
+                  ):
+                      return False
+
+                  actual_port = parsed.port or 443
+                  expected_port = parsed_domain.port or 443
+
+                  return actual_port == expected_port
+
+              except ValueError:
+                  return False
+
+          MAX_ATTEMPTS = 4
+          BATCH_LIMIT = 200
+
+          queue = json.load(open("state/pending.json"))
+
+          target = open(
+              "state/queue-target-sha"
+          ).read().strip()
+
+          batch = []
+
+          class Extractor(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+
+                  self.main_depth = 0
+                  self.main = []
+
+                  self.title_depth = 0
+                  self.title = []
+
+                  self.meta = {}
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+
+                  if tag == "main":
+                      self.main_depth += 1
+
+                  if tag == "title":
+                      self.title_depth += 1
+
+                  if tag == "meta":
+                      name = attrs.get("name", "").lower()
+
+                      if name in ("description", "robots"):
+                          self.meta[name] = attrs.get("content", "")
+
+                  if tag == "link":
+                      rel = attrs.get("rel", "").lower().split()
+
+                      if "canonical" in rel:
+                          self.meta["canonical"] = attrs.get("href", "")
+
+                  if self.main_depth:
+                      rendered = "<" + tag
+
+                      for key, value in sorted(attrs.items()):
+                          rendered += f' {key}="{value}"'
+
+                      rendered += ">"
+
+                      self.main.append(rendered)
+
+              def handle_endtag(self, tag):
+                  if self.main_depth:
+                      self.main.append(f"</{tag}>")
+
+                  if tag == "main" and self.main_depth:
+                      self.main_depth -= 1
+
+                  if tag == "title" and self.title_depth:
+                      self.title_depth -= 1
+
+              def handle_data(self, data):
+                  if self.main_depth:
+                      self.main.append(data)
+
+                  if self.title_depth:
+                      self.title.append(data)
+
+          def fingerprint(html):
+              parser = Extractor()
+              parser.feed(html)
+
+              normalize = lambda value: re.sub(
+                  r"\s+", " ", value
+              ).strip()
+
+              return {
+                  "main": normalize("".join(parser.main)),
+                  "title": normalize(" ".join(parser.title)),
+                  "description": normalize(
+                      parser.meta.get("description", "")
+                  ),
+                  "canonical": normalize(
+                      parser.meta.get("canonical", "")
+                  ),
+                  "robots": normalize(
+                      parser.meta.get("robots", "")
+                  )
+              }
+
+          def expected_html(path):
+              return subprocess.check_output(
+                  [
+                      "git", "-C", "website", "show",
+                      f"{target}:{path}"
+                  ]
+              ).decode("utf-8", errors="replace")
+
+          def check_deleted(url):
+              original = urlparse(DOMAIN + url)
+              redirects = []
+
+              class SameOriginRedirect(
+                  urllib.request.HTTPRedirectHandler
+              ):
+                  def redirect_request(
+                      self, req, fp, code, msg, headers, newurl
+                  ):
+                      destination = urljoin(
+                          req.full_url,
+                          newurl
+                      )
+
+                      if not same_origin(destination):
+                          raise urllib.error.HTTPError(
+                              req.full_url,
+                              code,
+                              "Cross-origin redirect blocked",
+                              headers,
+                              fp
+                          )
+
+                      redirects.append(destination)
+
+                      return super().redirect_request(
+                          req,
+                          fp,
+                          code,
+                          msg,
+                          headers,
+                          destination
+                      )
+
+              opener = urllib.request.build_opener(
+                  SameOriginRedirect()
+              )
+
+              try:
+                  with opener.open(
+                      DOMAIN + url,
+                      timeout=15
+                  ) as response:
+                      code = response.status
+                      final_url = response.geturl()
+
+              except urllib.error.HTTPError as error:
+                  code = error.code
+
+                  if code in (404, 410) and not redirects:
+                      return True
+
+                  return False
+
+              except Exception:
+                  return False
+
+              if not redirects or code != 200:
+                  return False
+
+              final = urlparse(final_url)
+
+              return (
+                  same_origin(final_url)
+                  and final.path != original.path
+              )
+
+          with tempfile.TemporaryDirectory() as temp:
+              for index, item in enumerate(queue):
+
+                  if len(batch) >= BATCH_LIMIT:
+                      break
+
+                  url = item["url"]
+
+                  if item["deleted"]:
+                      confirmed = False
+
+                      for attempt in range(MAX_ATTEMPTS):
+                          if check_deleted(url):
+                              confirmed = True
+                              break
+
+                          if attempt < MAX_ATTEMPTS - 1:
+                              time.sleep(5 * (attempt + 1))
+
+                      if confirmed:
+                          batch.append(item)
+                          print(f"CONFIRMED DELETED {url}")
+                      else:
+                          print(f"NOT CONFIRMED DELETED {url}")
+
+                      continue
+
+                  expected = fingerprint(
+                      expected_html(item["path"])
+                  )
+
+                  confirmed = False
+
+                  for attempt in range(MAX_ATTEMPTS):
+
+                      body = os.path.join(
+                          temp,
+                          f"page-{index}.html"
+                      )
+
+                      result = subprocess.run(
+                          [
+                              "curl", "-sS", "-L",
+                              "--max-redirs", "5",
+                              "--connect-timeout", "5",
+                              "--max-time", "15",
+                              "-o", body,
+                              "-w", "%{http_code}\n%{url_effective}",
+                              DOMAIN + url
+                          ],
+                          capture_output=True,
+                          text=True
+                      )
+
+                      output = result.stdout.strip().splitlines()
+
+                      code = output[0] if output else ""
+                      effective_url = output[1] if len(output) > 1 else ""
+
+                      if code == "200" and same_origin(effective_url):
+                          try:
+                              with open(
+                                  body,
+                                  encoding="utf-8"
+                              ) as f:
+                                  actual = fingerprint(f.read())
+
+                              if actual == expected:
+                                  confirmed = True
+                                  break
+
+                          except Exception:
+                              pass
+
+                      if attempt < MAX_ATTEMPTS - 1:
+                          time.sleep(5 * (attempt + 1))
+
+                  if confirmed:
+                      batch.append(item)
+                      print(f"CONFIRMED CHANGED {url}")
+                  else:
+                      print(f"NOT CONFIRMED CHANGED {url}")
+
+          with open(
+              "state/current-batch.json", "w"
+          ) as f:
+              json.dump(
+                  batch,
+                  f,
+                  ensure_ascii=False,
+                  indent=2
+              )
+
+          print(f"Confirmed published URLs: {len(batch)}")
+          print(f"Total queued URLs: {len(queue)}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"batch_count={len(batch)}\n")
+          PY
+
+      - name: Diagnostic mode
+        if: steps.detect.outputs.ready == 'true' && env.DRY_RUN == 'true'
+        shell: bash
+        run: |
+          echo "DRY RUN — no IndexNow requests will be sent."
+
+          python3 <<'PY'
+          import json
+
+          queue = json.load(open("state/pending.json"))
+          batch = json.load(open("state/current-batch.json"))
+
+          print(f"Queued URLs: {len(queue)}")
+          print(f"Verified URLs: {len(batch)}")
+
+          print("Verified batch:")
+
+          for item in batch:
+              print(item["url"])
+          PY
+
+      - name: Validate IndexNow API key
+        if: steps.detect.outputs.ready == 'true' && steps.verify.outputs.batch_count != '0' && env.DRY_RUN != 'true'
+        env:
+          INDEX_NOW_API_KEY: ${{ secrets.INDEX_NOW_API_KEY }}
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import urllib.request
+
+          key = os.environ.get("INDEX_NOW_API_KEY", "")
+
+          if not re.fullmatch(r"[A-Za-z0-9-]{8,128}", key):
+              raise SystemExit("Invalid or missing IndexNow API key.")
+
+          domain = os.environ.get("WEBSITE_URL", "").rstrip("/")
+          url = f"{domain}/{key}.txt"
+
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "IndexNow-Git-Publisher/1.0"}
+          )
+
+          try:
+              with urllib.request.urlopen(
+                  request,
+                  timeout=20
+              ) as response:
+                  content = response.read().decode(
+                      "utf-8"
+                  ).strip()
+
+          except Exception as error:
+              raise SystemExit(
+                  f"IndexNow key file validation failed: {error}"
+              )
+
+          if content != key:
+              raise SystemExit(
+                  "Public key file does not match API key."
+              )
+
+          print("IndexNow API key validated successfully.")
+          PY
+
+      - name: Submit URLs to IndexNow
+        if: steps.detect.outputs.ready == 'true' && steps.verify.outputs.batch_count != '0' && env.DRY_RUN != 'true'
+        env:
+          INDEX_NOW_API_KEY: ${{ secrets.INDEX_NOW_API_KEY }}
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+          from urllib.parse import urlparse
+
+          batch = json.load(
+              open("state/current-batch.json")
+          )
+
+          key = os.environ["INDEX_NOW_API_KEY"]
+
+          if not batch:
+              raise SystemExit("No confirmed URLs to submit.")
+
+          domain = os.environ.get("WEBSITE_URL", "").rstrip("/")
+          host = urlparse(domain).hostname
+
+          if not host:
+              raise SystemExit("Invalid WEBSITE_URL.")
+
+          payload = {
+              "host": host,
+              "key": key,
+              "keyLocation": f"{domain}/{key}.txt",
+              "urlList": [
+                  domain + item["url"]
+                  for item in batch
+              ]
+          }
+
+          data = json.dumps(payload).encode("utf-8")
+
+          request = urllib.request.Request(
+              "https://api.indexnow.org/indexnow",
+              data=data,
+              headers={
+                  "Content-Type": "application/json; charset=utf-8",
+                  "User-Agent": "IndexNow-Git-Publisher/1.0"
+              },
+              method="POST"
+          )
+
+          for attempt in range(1, 6):
+
+              try:
+                  with urllib.request.urlopen(
+                      request,
+                      timeout=30
+                  ) as response:
+
+                      code = response.status
+                      body = response.read().decode(
+                          "utf-8",
+                          errors="replace"
+                      )
+
+                  print(f"IndexNow response: HTTP {code}")
+
+                  if body:
+                      print(body[:1000])
+
+                  if code in (200, 202):
+                      print(
+                          f"Successfully submitted {len(batch)} URLs."
+                      )
+                      break
+
+                  raise SystemExit(
+                      f"Unexpected IndexNow response: {code}"
+                  )
+
+              except urllib.error.HTTPError as error:
+
+                  code = error.code
+                  body = error.read().decode(
+                      "utf-8",
+                      errors="replace"
+                  )
+
+                  print(f"IndexNow response: HTTP {code}")
+
+                  if body:
+                      print(body[:1000])
+
+                  if code == 429 or 500 <= code <= 599:
+
+                      retry_after = error.headers.get(
+                          "Retry-After"
+                      )
+
+                      delay = None
+
+                      if retry_after:
+                          try:
+                              delay = int(retry_after)
+                          except ValueError:
+                              from email.utils import parsedate_to_datetime
+                              from datetime import datetime, timezone
+
+                              try:
+                                  date = parsedate_to_datetime(
+                                      retry_after
+                                  )
+
+                                  delay = max(
+                                      1,
+                                      int(
+                                          (
+                                              date - datetime.now(
+                                                  timezone.utc
+                                              )
+                                          ).total_seconds()
+                                      )
+                                  )
+                              except Exception:
+                                  delay = None
+
+                      if delay is None:
+                          delay = attempt * 30
+
+                      delay = min(max(delay, 1), 300)
+
+                      if attempt < 5:
+                          print(f"Retrying in {delay} seconds.")
+                          time.sleep(delay)
+                          continue
+
+                  raise SystemExit(
+                      f"IndexNow request failed: HTTP {code}"
+                  )
+
+              except Exception as error:
+
+                  if attempt == 5:
+                      raise SystemExit(
+                          f"IndexNow network error: {error}"
+                      )
+
+                  delay = attempt * 15
+
+                  print(
+                      f"Network error: {error}. "
+                      f"Retrying in {delay} seconds."
+                  )
+
+                  time.sleep(delay)
+
+          else:
+              raise SystemExit("IndexNow retries exhausted.")
+
+          PY
+
+      - name: Remove successfully submitted URLs
+        if: success() && steps.detect.outputs.ready == 'true' && steps.verify.outputs.batch_count != '0' && env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+
+          queue = json.load(
+              open("state/pending.json")
+          )
+
+          batch = json.load(
+              open("state/current-batch.json")
+          )
+
+          sent = {
+              (item["url"], item["deleted"])
+              for item in batch
+          }
+
+          remaining = [
+              item for item in queue
+              if (item["url"], item["deleted"]) not in sent
+          ]
+
+          with open("state/pending.json", "w") as f:
+              json.dump(
+                  remaining,
+                  f,
+                  ensure_ascii=False,
+                  indent=2
+              )
+
+          print(f"Submitted: {len(batch)}")
+          print(f"Remaining: {len(remaining)}")
+          PY
+
+      - name: Advance SHA after queue completion
+        if: success() && steps.detect.outputs.ready == 'true' && steps.verify.outputs.batch_count != '0' && env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+
+          queue = json.load(
+              open("state/pending.json")
+          )
+
+          if queue:
+              print("Queue not empty. SHA remains unchanged.")
+              raise SystemExit(0)
+
+          target = open(
+              "state/queue-target-sha"
+          ).read().strip()
+
+          with open(
+              "state/last-processed-sha", "w"
+          ) as f:
+              f.write(target + "\n")
+
+          os.remove("state/queue-target-sha")
+
+          print(f"Processed SHA advanced to {target}")
+          PY
+
+      - name: Save processing state
+        if: always()
+        shell: bash
+        run: |
+          rm -f state/current-batch.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A state/
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update IndexNow processing state"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          else
+            echo "No state changes."
+          fi
