@@ -700,15 +700,43 @@ jobs:
           python3 <<'PY'
           import os
           import re
+          import urllib.error
           import urllib.request
+          from urllib.parse import urlparse
 
           key = os.environ.get("INDEX_NOW_API_KEY", "")
-
           if not re.fullmatch(r"[A-Za-z0-9-]{8,128}", key):
               raise SystemExit("Invalid or missing IndexNow API key.")
 
           domain = os.environ.get("WEBSITE_URL", "").rstrip("/")
+          parsed = urlparse(domain)
+
+          if (
+              parsed.scheme != "https"
+              or not parsed.hostname
+              or parsed.path
+              or parsed.query
+              or parsed.fragment
+              or parsed.username
+              or parsed.password
+          ):
+              raise SystemExit("Invalid WEBSITE_URL.")
+
           url = f"{domain}/{key}.txt"
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(
+                  self, req, fp, code, msg, headers, newurl
+              ):
+                  raise urllib.error.HTTPError(
+                      req.full_url,
+                      code,
+                      "Redirect blocked during API key validation.",
+                      headers,
+                      fp
+                  )
+
+          opener = urllib.request.build_opener(NoRedirect())
 
           request = urllib.request.Request(
               url,
@@ -716,13 +744,8 @@ jobs:
           )
 
           try:
-              with urllib.request.urlopen(
-                  request,
-                  timeout=20
-              ) as response:
-                  content = response.read().decode(
-                      "utf-8"
-                  ).strip()
+              with opener.open(request, timeout=20) as response:
+                  content = response.read().decode("utf-8").strip()
 
           except Exception as error:
               raise SystemExit(
