@@ -966,10 +966,20 @@ jobs:
               method="POST"
           )
 
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(
+                      req.full_url, code,
+                      "Redirect blocked during IndexNow submission.",
+                      headers, fp
+                  )
+
+          opener = urllib.request.build_opener(NoRedirect())
+
           for attempt in range(1, 6):
 
               try:
-                  with urllib.request.urlopen(
+                  with opener.open(
                       request,
                       timeout=30
                   ) as response:
