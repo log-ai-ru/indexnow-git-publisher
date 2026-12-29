@@ -62,6 +62,11 @@ jobs:
         run: |
           python3 <<'PY'
           import json
+          import http.client
+          import ipaddress
+          import socket
+          import ssl
+          import time
           import os
           import re
           import subprocess
@@ -401,6 +406,152 @@ jobs:
               except ValueError:
                   return False
 
+          def fetch_page(start_url, output_path):
+              deadline = time.monotonic() + 15
+              current_url = start_url
+              redirects = 0
+
+              blocked_suffixes = (
+                  ".localhost", ".local", ".internal",
+                  ".lan", ".home", ".test",
+              )
+
+              def remaining_time():
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      raise TimeoutError("Page download timed out")
+                  return remaining
+
+              while True:
+                  remaining_time()
+
+                  if not same_origin(current_url):
+                      raise ValueError("Cross-origin URL blocked")
+
+                  parsed = urlparse(current_url)
+                  host = parsed.hostname.lower()
+                  port = parsed.port or 443
+
+                  if host == "localhost" or host.endswith(blocked_suffixes):
+                      raise ValueError("Local hostname blocked")
+
+                  resolved = subprocess.run(
+                      ["getent", "ahosts", host],
+                      capture_output=True,
+                      text=True,
+                      timeout=remaining_time(),
+                      check=False,
+                  )
+
+                  if resolved.returncode != 0:
+                      raise ValueError("DNS resolution failed")
+
+                  ips = []
+                  for line in resolved.stdout.splitlines():
+                      fields = line.split()
+                      if not fields:
+                          continue
+                      try:
+                          address = ipaddress.ip_address(fields[0])
+                      except ValueError:
+                          continue
+
+                      value = str(address)
+                      if address.is_global and value not in ips:
+                          ips.append(value)
+
+                  if not ips:
+                      raise ValueError("No public IP address available")
+
+                  request_target = parsed.path or "/"
+                  if parsed.query:
+                      request_target += "?" + parsed.query
+
+                  redirected = False
+                  last_error = None
+
+                  for ip in ips:
+                      remaining = remaining_time()
+
+                      class PinnedHTTPSConnection(http.client.HTTPSConnection):
+                          def connect(self):
+                              raw = socket.create_connection(
+                                  (ip, port),
+                                  timeout=remaining_time(),
+                              )
+                              try:
+                                  self.sock = self._context.wrap_socket(
+                                      raw,
+                                      server_hostname=host,
+                                  )
+                                  self.sock.settimeout(remaining_time())
+                              except Exception:
+                                  raw.close()
+                                  raise
+
+                      connection = PinnedHTTPSConnection(
+                          host,
+                          port,
+                          timeout=remaining,
+                          context=ssl.create_default_context(),
+                      )
+
+                      try:
+                          connection.request("GET", request_target)
+
+                          connection.sock.settimeout(remaining_time())
+                          response = connection.getresponse()
+                          status = response.status
+
+                          if status in (301, 302, 303, 307, 308):
+                              location = response.getheader("Location")
+                              response.close()
+
+                              if not location or redirects >= 5:
+                                  return status, current_url
+
+                              destination = urljoin(current_url, location)
+
+                              if not same_origin(destination):
+                                  raise ValueError("Cross-origin redirect blocked")
+
+                              current_url = destination
+                              redirects += 1
+                              redirected = True
+                              break
+
+                          if status != 200:
+                              response.close()
+                              return status, current_url
+
+                          with open(output_path, "wb") as output:
+                              while True:
+                                  connection.sock.settimeout(remaining_time())
+                                  chunk = response.read(65536)
+
+                                  if not chunk:
+                                      break
+
+                                  output.write(chunk)
+
+                          return status, current_url
+
+                      except (OSError, http.client.HTTPException) as exc:
+                          last_error = exc
+
+                      finally:
+                          connection.close()
+
+                  if redirected:
+                      continue
+
+                  remaining_time()
+
+                  if last_error is not None:
+                      raise last_error
+
+                  raise OSError("No usable public IP address")
+
           MAX_ATTEMPTS = 4
           BATCH_LIMIT = 200
 
@@ -610,24 +761,17 @@ jobs:
                           f"page-{index}.html"
                       )
 
-                      result = subprocess.run(
-                          [
-                              "curl", "-sS", "-L",
-                              "--max-redirs", "5",
-                              "--connect-timeout", "5",
-                              "--max-time", "15",
-                              "-o", body,
-                              "-w", "%{http_code}\n%{url_effective}",
-                              DOMAIN + url
-                          ],
-                          capture_output=True,
-                          text=True
-                      )
+                      try:
+                          code, effective_url = fetch_page(
+                              DOMAIN + url, body
+                          )
+                      except Exception as exc:
+                          print(
+                              f"PAGE CHECK FAILED {url}: "
+                              f"{type(exc).__name__}: {exc}"
+                          )
+                          code, effective_url = "", ""
 
-                      output = result.stdout.strip().splitlines()
-
-                      code = output[0] if output else ""
-                      effective_url = output[1] if len(output) > 1 else ""
 
                       if code == "200" and same_origin(effective_url):
                           try:
