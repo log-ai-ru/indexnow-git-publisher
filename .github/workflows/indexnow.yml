@@ -925,6 +925,8 @@ jobs:
           import json
           import os
           import time
+          import http.client
+          import ssl
           import urllib.error
           import urllib.request
           from urllib.parse import urlparse
@@ -1094,7 +1096,7 @@ jobs:
                       f"IndexNow request failed: HTTP {code}"
                   )
 
-              except Exception as error:
+              except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, ssl.SSLError) as error:
 
                   if attempt == 5:
                       raise SystemExit(
