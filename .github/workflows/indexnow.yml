@@ -939,19 +939,48 @@ jobs:
               raise SystemExit("No confirmed URLs to submit.")
 
           domain = os.environ.get("WEBSITE_URL", "").rstrip("/")
-          host = urlparse(domain).hostname
-
-          if not host:
+          parsed_domain = urlparse(domain)
+          try:
+              parsed_domain.port
+          except ValueError:
+              raise SystemExit("Invalid WEBSITE_URL port.")
+          if (
+              parsed_domain.scheme != "https"
+              or not parsed_domain.hostname
+              or parsed_domain.path
+              or parsed_domain.query
+              or parsed_domain.fragment
+              or parsed_domain.username
+              or parsed_domain.password
+          ):
               raise SystemExit("Invalid WEBSITE_URL.")
+          host = parsed_domain.hostname.lower()
+
+          url_list = []
+          for item in batch:
+              if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+                  raise SystemExit("Invalid URL entry in submission batch.")
+              url = item["url"]
+              parsed_url = urlparse(url)
+              if (
+                  not url.startswith("/")
+                  or url.startswith("//")
+                  or "\\" in url
+                  or parsed_url.scheme
+                  or parsed_url.netloc
+                  or parsed_url.query
+                  or parsed_url.fragment
+                  or parsed_url.path != url
+                  or any(ord(char) < 32 or ord(char) == 127 for char in url)
+              ):
+                  raise SystemExit(f"Invalid URL in submission batch: {url!r}")
+              url_list.append(domain + url)
 
           payload = {
               "host": host,
               "key": key,
               "keyLocation": f"{domain}/{key}.txt",
-              "urlList": [
-                  domain + item["url"]
-                  for item in batch
-              ]
+              "urlList": url_list
           }
 
           data = json.dumps(payload).encode("utf-8")
