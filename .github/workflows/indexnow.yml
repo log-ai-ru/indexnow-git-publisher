@@ -1123,6 +1123,7 @@ jobs:
         run: |
           python3 <<'PY'
           import json
+          import os
 
           queue = json.load(
               open("state/pending.json")
@@ -1142,13 +1143,15 @@ jobs:
               if (item["url"], item["deleted"]) not in sent
           ]
 
-          with open("state/pending.json", "w") as f:
+          temporary = "state/pending.json.tmp"
+          with open(temporary, "w") as f:
               json.dump(
                   remaining,
                   f,
                   ensure_ascii=False,
                   indent=2
               )
+          os.replace(temporary, "state/pending.json")
 
           print(f"Submitted: {len(batch)}")
           print(f"Remaining: {len(remaining)}")
@@ -1174,10 +1177,10 @@ jobs:
               "state/queue-target-sha"
           ).read().strip()
 
-          with open(
-              "state/last-processed-sha", "w"
-          ) as f:
+          temporary = "state/last-processed-sha.tmp"
+          with open(temporary, "w") as f:
               f.write(target + "\n")
+          os.replace(temporary, "state/last-processed-sha")
 
           os.remove("state/queue-target-sha")
 
