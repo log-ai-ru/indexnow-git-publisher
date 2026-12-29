@@ -25,6 +25,17 @@ jobs:
       WEBSITE_BRANCH: ${{ vars.WEBSITE_BRANCH || 'main' }}
 
     steps:
+      - name: Validate DRY_RUN configuration
+        shell: bash
+        run: |
+          case "${DRY_RUN}" in
+            true|false) ;;
+            *)
+              echo "::error::INDEXNOW_DRY_RUN must be exactly 'true' or 'false'."
+              exit 1
+              ;;
+          esac
+
       - name: Checkout automation repository
         uses: actions/checkout@v7
 
