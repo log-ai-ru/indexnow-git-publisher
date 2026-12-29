@@ -37,12 +37,12 @@ jobs:
           esac
 
       - name: Checkout automation repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref }}
 
       - name: Checkout website repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.WEBSITE_REPOSITORY }}
           ref: ${{ vars.WEBSITE_BRANCH || 'main' }}
