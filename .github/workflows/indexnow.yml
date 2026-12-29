@@ -38,6 +38,8 @@ jobs:
 
       - name: Checkout automation repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
 
       - name: Checkout website repository
         uses: actions/checkout@v7
