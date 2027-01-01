@@ -26,7 +26,7 @@ The workflow is designed for static websites and Git-based publishing workflows.
 3. It compares website HTML files between the previous processed revision and the current revision.
 4. It identifies meaningful page changes and updates the pending URL queue.
 5. It checks the publicly accessible website to confirm that changed pages match the expected published content.
-6. It verifies deleted URLs before including them in a submission batch.
+6. It verifies deleted URLs and same-origin redirects before including them in a submission batch.
 7. In live mode, it validates the IndexNow API key and submits confirmed URLs.
 8. After a successful submission, it removes the submitted URLs from the queue.
 9. When the queue is empty, it advances the saved Git revision.
@@ -59,7 +59,7 @@ Create a workflow file inside it:
 
 `indexnow.yml`
 
-Copy the complete workflow from this project into that file and commit the changes to your repository's default branch.
+Copy the complete workflow from `.github/workflows/indexnow.yml` in this project into that file and commit the changes to your repository's default branch.
 
 Do not rename the required configuration variables or secrets unless you also update the workflow.
 
@@ -137,11 +137,7 @@ Save the secret.
 
 The IndexNow API key must also be publicly accessible on your website.
 
-Create a plain text file named:
-
-`YOUR_API_KEY.txt`
-
-Replace `YOUR_API_KEY` with your actual key.
+Create a plain text file named `<YOUR_API_KEY>.txt`, replacing `<YOUR_API_KEY>` with your actual API key. Do not use `YOUR_API_KEY.txt` as the literal filename.
 
 The file must be available at the website root:
 
@@ -448,4 +444,4 @@ This project is distributed under the MIT License. See the `LICENSE` file.
 
 ## Author
 
-Developed and maintained by **[LOG-AI](https://log-ai.ru)** — business process automation, systems integration, and applied AI solutions.
+Developed and maintained by **[LOG-AI](https://log-ai.ru/)** — business process automation, systems integration, and applied AI solutions.
